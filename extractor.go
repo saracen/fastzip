@@ -289,15 +289,19 @@ func (e *Extractor) entryName(file *zip.File) (string, error) {
 
 func (e *Extractor) createDirectory(root *os.Root, name string, file *zip.File) error {
 	err := root.Mkdir(name, 0777)
-	if errors.Is(err, fs.ErrExist) {
+	if err != nil {
 		// Anything other than a directory in the way is replaced rather than
 		// kept: a symbolic link would otherwise be followed by the entries
 		// below it, and a file would have the directory's metadata applied.
-		var fi os.FileInfo
-		fi, err = root.Lstat(name)
-		if err == nil && !fi.IsDir() {
-			if err = root.Remove(name); err == nil {
-				err = root.Mkdir(name, 0777)
+		// This is not limited to fs.ErrExist: where os.Root has no openat, as
+		// on js and Plan 9, a symbolic link in the way that leads outside of
+		// the chroot is reported as escaping it instead.
+		if fi, lerr := root.Lstat(name); lerr == nil {
+			err = nil
+			if !fi.IsDir() {
+				if err = root.Remove(name); err == nil {
+					err = root.Mkdir(name, 0777)
+				}
 			}
 		}
 	}
