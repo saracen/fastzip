@@ -13,6 +13,7 @@ import (
 
 	"github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
+	"github.com/saracen/fastzip/internal/extrafield"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -907,5 +908,34 @@ func TestExtractorDropsSetuidSetgidStickyBits(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky), "%s should have no special bits", name)
 		assert.Equal(t, os.FileMode(0755), fi.Mode().Perm(), "%s perm", name)
+	}
+}
+
+// A malformed Info-ZIP New Unix field is reported as an error.
+func TestExtractorRejectsMalformedUnixField(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mode        os.FileMode
+		concurrency int
+	}{
+		{"file", 0644, 1},
+		{"file", 0644, 4},
+		{"dir/", os.ModeDir | 0755, 1},
+	} {
+		t.Run(fmt.Sprintf("%s concurrency %d", tc.name, tc.concurrency), func(t *testing.T) {
+			chroot, _ := testChroot(t)
+			archive := filepath.Join(t.TempDir(), "archive.zip")
+			testWriteZip(t, archive, func(zw *zip.Writer) {
+				hdr := &zip.FileHeader{Name: tc.name, Modified: fixedModTime}
+				hdr.SetMode(tc.mode)
+				// version 1, UID size 4, UID 1000, then nothing.
+				hdr.Extra = []byte{0x75, 0x78, 6, 0, 1, 4, 0xe8, 3, 0, 0}
+				_, err := zw.CreateHeader(hdr)
+				require.NoError(t, err)
+			})
+
+			err := testExtractArchive(t, archive, chroot, WithExtractorConcurrency(tc.concurrency))
+			require.ErrorIs(t, err, extrafield.ErrInvalidFormat)
+		})
 	}
 }

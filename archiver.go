@@ -19,8 +19,8 @@ import (
 
 	"github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
+	"github.com/saracen/fastzip/internal/extrafield"
 	"github.com/saracen/fastzip/internal/filepool"
-	"github.com/saracen/zipextra"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -470,7 +470,7 @@ func (a *Archiver) createHeaderRaw(fi os.FileInfo, fh *zip.FileHeader) (io.Write
 
 	if !fh.Modified.IsZero() {
 		fh.ModifiedDate, fh.ModifiedTime = timeToMsDosTime(fh.Modified)
-		fh.Extra = append(fh.Extra, zipextra.NewExtendedTimestamp(fh.Modified).Encode()...)
+		fh.Extra = extrafield.AppendExtendedTimestamp(fh.Extra, fh.Modified)
 	}
 
 	return a.createRaw(fi, fh)

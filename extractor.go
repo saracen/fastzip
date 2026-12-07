@@ -18,7 +18,7 @@ import (
 
 	"github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
-	"github.com/saracen/zipextra"
+	"github.com/saracen/fastzip/internal/extrafield"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -421,7 +421,7 @@ func (e *Extractor) createFile(ctx context.Context, root *os.Root, name string, 
 }
 
 func (e *Extractor) updateFileMetadata(root *os.Root, name string, file *zip.File) error {
-	fields, err := zipextra.Parse(file.Extra)
+	unixField, ok, err := extrafield.Lookup(file.Extra, extrafield.UnixNID)
 	if err != nil {
 		return err
 	}
@@ -434,17 +434,16 @@ func (e *Extractor) updateFileMetadata(root *os.Root, name string, file *zip.Fil
 		return err
 	}
 
-	unixfield, ok := fields[zipextra.ExtraFieldUnixN]
 	if !ok {
 		return nil
 	}
 
-	unix, err := unixfield.InfoZIPNewUnix()
+	uid, gid, err := extrafield.ParseUnixN(unixField)
 	if err != nil {
 		return err
 	}
 
-	err = lchown(root, name, int(unix.Uid.Int64()), int(unix.Gid.Int64()))
+	err = lchown(root, name, int(uid), int(gid))
 	if err == nil {
 		return nil
 	}
