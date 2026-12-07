@@ -62,8 +62,12 @@ func WithArchiverBufferSize(n int) ArchiverOption {
 }
 
 // WithStageDirectory sets the directory to be used to stage compressed files
-// before they're written to the archive. The default is the directory to be
-// archived.
+// before they're written to the archive. The default is os.TempDir(), so on
+// Unix, TMPDIR can move it to another disk.
+//
+// Only data beyond each file's buffer (see WithArchiverBufferSize) is written
+// to the stage directory. If the directory is backed by memory, as a tmpfs is,
+// staged data uses that memory.
 func WithStageDirectory(dir string) ArchiverOption {
 	return func(o *archiverOptions) error {
 		o.stageDir = dir

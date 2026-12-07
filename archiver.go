@@ -70,7 +70,7 @@ func NewArchiver(w io.Writer, chroot string, opts ...ArchiverOption) (*Archiver,
 
 	a.options.method = zip.Deflate
 	a.options.concurrency = runtime.GOMAXPROCS(0)
-	a.options.stageDir = chroot
+	a.options.stageDir = os.TempDir()
 	a.options.bufferSize = -1
 	for _, o := range opts {
 		err := o(&a.options)
