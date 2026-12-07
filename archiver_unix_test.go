@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build unix
 
 package fastzip
 
@@ -8,11 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/klauspost/compress/zip"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestArchiveStableFileOrderSkipsIrregularEntries(t *testing.T) {
@@ -27,7 +27,7 @@ func TestArchiveStableFileOrderSkipsIrregularEntries(t *testing.T) {
 	defer os.RemoveAll(dir)
 
 	fifo := filepath.Join(dir, "file3.fifo")
-	require.NoError(t, syscall.Mkfifo(fifo, 0666))
+	require.NoError(t, unix.Mkfifo(fifo, 0666))
 	fi, err := os.Lstat(fifo)
 	require.NoError(t, err)
 	require.NotZero(t, fi.Mode()&os.ModeNamedPipe)

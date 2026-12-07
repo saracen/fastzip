@@ -142,7 +142,7 @@ func TestArchive(t *testing.T) {
 					if fi.IsDir() {
 						continue
 					}
-					if runtime.GOOS == "windows" && fi.Mode()&os.ModeSymlink != 0 {
+					if !symlinkMetadataPreserved && fi.Mode()&os.ModeSymlink != 0 {
 						continue
 					}
 					assert.Equal(t, fixedModTime.Unix(), fi.ModTime().Unix(), "file %v mod time not equal", pathname)
@@ -564,16 +564,22 @@ func TestArchiveCancelContext(t *testing.T) {
 				require.NoError(t, a.Close())
 			}()
 
+			// Poll rather than spin, so that Archive gets to run on
+			// platforms that can't preempt a busy goroutine, such as js/wasm.
+			timeout := time.After(30 * time.Second)
+			poll := time.NewTicker(time.Millisecond)
+			defer poll.Stop()
+
 			for {
 				select {
 				case err := <-done:
 					require.EqualError(t, err, "context canceled")
 					return
 
-				case <-time.After(30 * time.Second):
+				case <-timeout:
 					t.Fatal("Archive did not return after cancellation")
 
-				default:
+				case <-poll.C:
 					// cancel as soon as any data is written
 					if bytes, _ := a.Written(); bytes > 0 {
 						cancel()

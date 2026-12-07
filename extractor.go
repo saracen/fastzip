@@ -289,15 +289,19 @@ func (e *Extractor) entryName(file *zip.File) (string, error) {
 
 func (e *Extractor) createDirectory(root *os.Root, name string, file *zip.File) error {
 	err := root.Mkdir(name, 0777)
-	if errors.Is(err, fs.ErrExist) {
+	if err != nil {
 		// Anything other than a directory in the way is replaced rather than
 		// kept: a symbolic link would otherwise be followed by the entries
 		// below it, and a file would have the directory's metadata applied.
-		var fi os.FileInfo
-		fi, err = root.Lstat(name)
-		if err == nil && !fi.IsDir() {
-			if err = root.Remove(name); err == nil {
-				err = root.Mkdir(name, 0777)
+		// This is not limited to fs.ErrExist: where os.Root has no openat, as
+		// on js and Plan 9, a symbolic link in the way that leads outside of
+		// the chroot is reported as escaping it instead.
+		if fi, lerr := root.Lstat(name); lerr == nil {
+			err = nil
+			if !fi.IsDir() {
+				if err = root.Remove(name); err == nil {
+					err = root.Mkdir(name, 0777)
+				}
 			}
 		}
 	}
@@ -336,7 +340,7 @@ func (e *Extractor) createSymlink(root *os.Root, name string, file *zip.File) er
 		// chroot. A dangling link that stays inside the chroot is allowed.
 		if _, err := root.Stat(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			_ = root.Remove(name)
-			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrPermission) {
+			if isSymlinkLoop(err) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrPermission) {
 				return fmt.Errorf("%s -> %s: cannot resolve symlink target: %w", filepath.Join(e.chroot, name), target, err)
 			}
 			return e.symlinkEscapesError(name, string(target))
