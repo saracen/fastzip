@@ -343,7 +343,7 @@ func (a *Archiver) compressFile(ctx context.Context, order *writeSerializer, idx
 	defer bufioReaderPool.Put(br)
 	br.Reset(f)
 
-	n, err := io.Copy(io.MultiWriter(fw, tmp.Hasher()), br)
+	n, err := io.Copy(ctxWriter{io.MultiWriter(fw, tmp.Hasher()), ctx}, br)
 	dclose(fw, &err)
 	if err != nil {
 		return err
