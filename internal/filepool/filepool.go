@@ -7,7 +7,6 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -141,7 +140,9 @@ func (f *File) Write(p []byte) (n int, err error) {
 
 	if len(p) > 0 {
 		if f.f == nil {
-			f.f, err = os.Create(filepath.Join(f.dir, fmt.Sprintf("fastzip_%02d", f.idx)))
+			// A unique name, so that an existing file, or one used by another pool
+			// staging in the same directory, is never opened and overwritten.
+			f.f, err = os.CreateTemp(f.dir, fmt.Sprintf("fastzip_%02d_*", f.idx))
 			if err != nil {
 				return n, err
 			}

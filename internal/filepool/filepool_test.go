@@ -14,6 +14,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// stagedFiles returns the files staged in dir for the pool file at idx.
+func stagedFiles(t *testing.T, dir string, idx int) []string {
+	t.Helper()
+
+	matches, err := filepath.Glob(filepath.Join(dir, fmt.Sprintf("fastzip_%02d_*", idx)))
+	require.NoError(t, err)
+	return matches
+}
+
 func TestFilePoolSizes(t *testing.T) {
 	tests := []struct {
 		size int
@@ -42,15 +51,13 @@ func TestFilePoolSizes(t *testing.T) {
 				assert.NoError(t, err)
 				fp.Put(f)
 
-				_, err = os.Lstat(filepath.Join(dir, fmt.Sprintf("fastzip_%02d", i)))
-				assert.NoError(t, err, fmt.Sprintf("fastzip_%02d should exist", i))
+				assert.Len(t, stagedFiles(t, dir, i), 1, "fastzip_%02d should exist", i)
 			}
 
 			// closing should cleanup temporary files
 			assert.NoError(t, fp.Close())
 			for i := 0; i < tc.size; i++ {
-				_, err = os.Lstat(filepath.Join(dir, fmt.Sprintf("fastzip_%02d", i)))
-				assert.Error(t, err, fmt.Sprintf("fastzip_%02d shouldn't exist", i))
+				assert.Empty(t, stagedFiles(t, dir, i), "fastzip_%02d shouldn't exist", i)
 			}
 		})
 	}
@@ -176,11 +183,10 @@ func TestFilePoolFileBuffer(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, len(tc.data), n)
 
-			_, err = os.Lstat(filepath.Join(dir, "fastzip_00"))
 			if tc.fileExists {
-				assert.NoError(t, err, "fastzip_00 should exist")
+				assert.Len(t, stagedFiles(t, dir, 0), 1, "fastzip_00 should exist")
 			} else {
-				assert.Error(t, err, "fastzip_00 should not exist")
+				assert.Empty(t, stagedFiles(t, dir, 0), "fastzip_00 should not exist")
 			}
 
 			// split reads to ensure read/write indexes track correctly
@@ -199,5 +205,47 @@ func TestFilePoolFileBuffer(t *testing.T) {
 
 			assert.Equal(t, tc.data, buf[:size])
 		})
+	}
+}
+
+func TestFilePoolKeepsExistingFiles(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "fastzip_00")
+	require.NoError(t, os.WriteFile(existing, []byte("not ours"), 0o600))
+
+	fp, err := New(dir, 1, 0)
+	require.NoError(t, err)
+
+	f := fp.Get()
+	_, err = f.Write([]byte("foobar"))
+	require.NoError(t, err)
+	fp.Put(f)
+	require.NoError(t, fp.Close())
+
+	data, err := os.ReadFile(existing)
+	require.NoError(t, err)
+	assert.Equal(t, "not ours", string(data))
+}
+
+func TestFilePoolsShareDirectory(t *testing.T) {
+	dir := t.TempDir()
+
+	var files []*File
+	for i := range 2 {
+		fp, err := New(dir, 1, 0)
+		require.NoError(t, err)
+		defer fp.Close()
+
+		f := fp.Get()
+		_, err = fmt.Fprintf(f, "pool %d", i)
+		require.NoError(t, err)
+
+		files = append(files, f)
+	}
+
+	for i, f := range files {
+		data, err := io.ReadAll(f)
+		require.NoError(t, err)
+		assert.Equal(t, fmt.Sprintf("pool %d", i), string(data))
 	}
 }
