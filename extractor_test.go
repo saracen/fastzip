@@ -48,7 +48,9 @@ func testExtract(t *testing.T, filename string, files map[string]testFile) map[s
 		result[pathname] = fi
 
 		mode := files[rel].mode
-		assert.Equal(t, mode.Perm(), fi.Mode().Perm(), "file %v perm not equal", rel)
+		if symlinkMetadataPreserved || fi.Mode()&os.ModeSymlink == 0 {
+			assert.Equal(t, mode.Perm(), fi.Mode().Perm(), "file %v perm not equal", rel)
+		}
 		assert.Equal(t, mode.IsDir(), fi.IsDir(), "file %v is_dir not equal", rel)
 		assert.Equal(t, mode&os.ModeSymlink, fi.Mode()&os.ModeSymlink, "file %v mode symlink not equal", rel)
 
@@ -91,12 +93,21 @@ func TestExtractCancelContext(t *testing.T) {
 			require.EqualError(t, e.Extract(ctx), "context canceled")
 		}()
 
+		// Poll rather than spin, so that Extract gets to run on platforms
+		// that can't preempt a busy goroutine, such as js/wasm.
+		timeout := time.After(30 * time.Second)
+		poll := time.NewTicker(time.Millisecond)
+		defer poll.Stop()
+
 		for {
 			select {
 			case <-done:
 				return
 
-			default:
+			case <-timeout:
+				t.Fatal("Extract did not return after cancellation")
+
+			case <-poll.C:
 				// cancel as soon as any data is written
 				if bytes, _ := e.Written(); bytes > 0 {
 					cancel()
@@ -679,8 +690,8 @@ func TestExtractorReplacesFileWithDirectory(t *testing.T) {
 
 // A symbolic link's own modification time is set on the link, not its target.
 func TestExtractorPreservesSymlinkTimes(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink times are not set on windows")
+	if !symlinkMetadataPreserved {
+		t.Skip("symlink times are only set on unix")
 	}
 
 	chroot, _ := testChroot(t)
