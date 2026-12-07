@@ -336,7 +336,7 @@ func (e *Extractor) createSymlink(root *os.Root, name string, file *zip.File) er
 		// chroot. A dangling link that stays inside the chroot is allowed.
 		if _, err := root.Stat(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			_ = root.Remove(name)
-			if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrPermission) {
+			if isSymlinkLoop(err) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, fs.ErrPermission) {
 				return fmt.Errorf("%s -> %s: cannot resolve symlink target: %w", filepath.Join(e.chroot, name), target, err)
 			}
 			return e.symlinkEscapesError(name, string(target))
