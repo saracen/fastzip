@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -581,6 +582,54 @@ func TestArchiveCancelContext(t *testing.T) {
 			}
 		})
 	}
+}
+
+// cancelWriter cancels the archive's context on its first write and counts the
+// bytes it is given.
+type cancelWriter struct {
+	w       io.Writer
+	cancel  context.CancelFunc
+	written *atomic.Int64
+}
+
+func (w cancelWriter) Write(p []byte) (int, error) {
+	w.cancel()
+	w.written.Add(int64(len(p)))
+	return w.w.Write(p)
+}
+
+func (w cancelWriter) Close() error { return nil }
+
+func TestArchiveCancelContextStopsStaging(t *testing.T) {
+	const (
+		cancelMethod = 0xfff1
+		size         = 4 * 1024 * 1024 // many 32 KiB copy chunks
+	)
+
+	files, dir := testCreateFiles(t, map[string]testFile{
+		"large": {mode: 0666, contents: strings.Repeat("a", size)},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var written atomic.Int64
+	a, err := NewArchiver(io.Discard, dir,
+		WithArchiverConcurrency(2),
+		WithArchiverMethod(cancelMethod),
+		WithStageDirectory(t.TempDir()),
+	)
+	require.NoError(t, err)
+	a.RegisterCompressor(cancelMethod, func(w io.Writer) (io.WriteCloser, error) {
+		return cancelWriter{w: w, cancel: cancel, written: &written}, nil
+	})
+
+	require.ErrorIs(t, a.Archive(ctx, files), context.Canceled)
+	require.NoError(t, a.Close())
+
+	// The file is staged at a concurrency of 2. Once the context is canceled,
+	// the copy into the staging file stops instead of compressing the rest.
+	assert.Less(t, written.Load(), int64(size))
 }
 
 func TestArchiveWithCompressor(t *testing.T) {

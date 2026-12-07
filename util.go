@@ -18,6 +18,21 @@ func incOnSuccess(inc *int64, err error) {
 	}
 }
 
+// ctxWriter stops a copy once ctx is done. The staging copy uses it rather
+// than countWriter because Written counts bytes written to the archive, and
+// staged bytes are counted when they are copied into it.
+type ctxWriter struct {
+	w   io.Writer
+	ctx context.Context
+}
+
+func (w ctxWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.w.Write(p)
+}
+
 type countWriter struct {
 	w       io.Writer
 	written *int64
