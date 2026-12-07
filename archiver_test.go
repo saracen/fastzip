@@ -685,6 +685,61 @@ func TestArchiveWithMethod(t *testing.T) {
 	testExtract(t, f.Name(), testFiles)
 }
 
+// stageProbe passes data through to its staging file, then calls check.
+type stageProbe struct {
+	w     io.Writer
+	check func()
+}
+
+func (p stageProbe) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	p.check()
+	return n, err
+}
+
+func (p stageProbe) Close() error { return nil }
+
+func TestArchiveStagesInTempDirByDefault(t *testing.T) {
+	const probeMethod = 0xfff2
+
+	files, chroot := testCreateFiles(t, map[string]testFile{
+		"bar.go": {mode: 0666, contents: strings.Repeat("bar", 1024)},
+		"foo.go": {mode: 0666, contents: strings.Repeat("foo", 1024)},
+	})
+
+	tmp := t.TempDir()
+	for _, env := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(env, tmp)
+	}
+
+	var inTemp, inChroot atomic.Int64
+	count := func(dir string) int64 {
+		matches, err := filepath.Glob(filepath.Join(dir, "fastzip_*"))
+		require.NoError(t, err)
+		return int64(len(matches))
+	}
+
+	// A buffer size of 0 stages all compressed data on disk.
+	a, err := NewArchiver(io.Discard, chroot,
+		WithArchiverConcurrency(2),
+		WithArchiverBufferSize(0),
+		WithArchiverMethod(probeMethod),
+	)
+	require.NoError(t, err)
+	a.RegisterCompressor(probeMethod, func(w io.Writer) (io.WriteCloser, error) {
+		return stageProbe{w: w, check: func() {
+			inTemp.Add(count(tmp))
+			inChroot.Add(count(chroot))
+		}}, nil
+	})
+
+	require.NoError(t, a.Archive(context.Background(), files))
+	require.NoError(t, a.Close())
+
+	assert.NotZero(t, inTemp.Load(), "files should be staged in the temp directory")
+	assert.Zero(t, inChroot.Load(), "files should not be staged in the archived directory")
+}
+
 func TestArchiveWithStageDirectory(t *testing.T) {
 	testFiles := map[string]testFile{
 		"foo.go": {mode: 0666},
