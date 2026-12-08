@@ -638,6 +638,55 @@ func TestArchiveCancelContextStopsStaging(t *testing.T) {
 	assert.Less(t, written.Load(), int64(size))
 }
 
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
+
+// Files are copied through a pooled bufio.Reader, so archiving one shouldn't
+// need a copy buffer of its own. Both copy paths are checked: streamed
+// straight into the archive, and staged through a temporary file.
+func TestArchiveDoesNotAllocateCopyBufferPerFile(t *testing.T) {
+	// A method that stages files without compressing them, so the flate
+	// writer pool doesn't add to what's measured. Staging also skips the
+	// in-memory buffer, which is allocated once per staging file rather than
+	// per archived file.
+	const passThroughMethod = 0xfff1
+
+	testFiles := make(map[string]testFile)
+	for i := 0; i < 512; i++ {
+		testFiles[fmt.Sprintf("file%03d", i)] = testFile{mode: 0666, contents: strings.Repeat("a", 1024)}
+	}
+	files, dir := testCreateFiles(t, testFiles)
+
+	tests := map[string][]ArchiverOption{
+		"streamed": {WithArchiverConcurrency(1), WithArchiverMethod(zip.Store)},
+		"staged":   {WithArchiverConcurrency(4), WithArchiverMethod(passThroughMethod), WithArchiverBufferSize(0)},
+	}
+
+	for tn, opts := range tests {
+		t.Run(tn, func(t *testing.T) {
+			a, err := NewArchiver(io.Discard, dir, append(opts, WithStageDirectory(t.TempDir()))...)
+			require.NoError(t, err)
+			a.RegisterCompressor(passThroughMethod, func(w io.Writer) (io.WriteCloser, error) {
+				return nopWriteCloser{w}, nil
+			})
+
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			require.NoError(t, a.Archive(context.Background(), files))
+			runtime.ReadMemStats(&after)
+			require.NoError(t, a.Close())
+
+			// A 32 KiB copy buffer per file would put this over 32 KiB on its
+			// own. The rest is about 1 KiB a file, or 8 to 11 KiB under the
+			// race detector, which drops a quarter of what's put back in a
+			// sync.Pool.
+			perFile := (after.TotalAlloc - before.TotalAlloc) / uint64(len(files))
+			assert.Less(t, perFile, uint64(16*1024))
+		})
+	}
+}
+
 func TestArchiveWithCompressor(t *testing.T) {
 	testFiles := map[string]testFile{
 		"foo.go": {mode: 0666},
