@@ -19,8 +19,8 @@ import (
 
 	"github.com/klauspost/compress/zip"
 	"github.com/klauspost/compress/zstd"
+	"github.com/saracen/fastzip/internal/extrafield"
 	"github.com/saracen/fastzip/internal/filepool"
-	"github.com/saracen/zipextra"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -341,7 +341,7 @@ func (a *Archiver) compressFile(ctx context.Context, order *writeSerializer, idx
 
 	br := bufioReaderPool.Get().(*bufio.Reader)
 	defer bufioReaderPool.Put(br)
-	br.Reset(f)
+	br.Reset(readerOnly{f})
 
 	n, err := io.Copy(ctxWriter{io.MultiWriter(fw, tmp.Hasher()), ctx}, br)
 	dclose(fw, &err)
@@ -382,7 +382,7 @@ func (a *Archiver) streamFile(hdr *zip.FileHeader) bool {
 func (a *Archiver) compressFileSimple(ctx context.Context, order *writeSerializer, idx int, f *os.File, fi os.FileInfo, hdr *zip.FileHeader) error {
 	br := bufioReaderPool.Get().(*bufio.Reader)
 	defer bufioReaderPool.Put(br)
-	br.Reset(f)
+	br.Reset(readerOnly{f})
 
 	return a.writeFileEntry(ctx, order, idx, int64(hdr.UncompressedSize64), br, func() (io.Writer, error) {
 		return a.createHeader(fi, hdr)
@@ -470,7 +470,7 @@ func (a *Archiver) createHeaderRaw(fi os.FileInfo, fh *zip.FileHeader) (io.Write
 
 	if !fh.Modified.IsZero() {
 		fh.ModifiedDate, fh.ModifiedTime = timeToMsDosTime(fh.Modified)
-		fh.Extra = append(fh.Extra, zipextra.NewExtendedTimestamp(fh.Modified).Encode()...)
+		fh.Extra = extrafield.AppendExtendedTimestamp(fh.Extra, fh.Modified)
 	}
 
 	return a.createRaw(fi, fh)
@@ -497,3 +497,10 @@ func timeToMsDosTime(t time.Time) (fDate uint16, fTime uint16) {
 	fTime = uint16(t.Second()/2 + t.Minute()<<5 + t.Hour()<<11)
 	return
 }
+
+// readerOnly hides *os.File's WriteTo from bufio.Reader, which would otherwise
+// hand the copy to it with an empty buffer, and os.File.WriteTo falls back to
+// io.Copy with a fresh 32 KiB buffer for anything but a socket.
+type readerOnly struct{ r io.Reader }
+
+func (r readerOnly) Read(p []byte) (int, error) { return r.r.Read(p) }

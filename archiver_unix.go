@@ -4,18 +4,17 @@ package fastzip
 
 import (
 	"io"
-	"math/big"
 	"os"
 	"syscall"
 
 	"github.com/klauspost/compress/zip"
-	"github.com/saracen/zipextra"
+	"github.com/saracen/fastzip/internal/extrafield"
 )
 
 func (a *Archiver) createHeader(fi os.FileInfo, hdr *zip.FileHeader) (io.Writer, error) {
 	stat, ok := fi.Sys().(*syscall.Stat_t)
 	if ok {
-		hdr.Extra = append(hdr.Extra, zipextra.NewInfoZIPNewUnix(big.NewInt(int64(stat.Uid)), big.NewInt(int64(stat.Gid))).Encode()...)
+		hdr.Extra = extrafield.AppendUnixN(hdr.Extra, stat.Uid, stat.Gid)
 	}
 
 	return a.zw.CreateHeader(hdr)
@@ -24,7 +23,7 @@ func (a *Archiver) createHeader(fi os.FileInfo, hdr *zip.FileHeader) (io.Writer,
 func (a *Archiver) createRaw(fi os.FileInfo, hdr *zip.FileHeader) (io.Writer, error) {
 	stat, ok := fi.Sys().(*syscall.Stat_t)
 	if ok {
-		hdr.Extra = append(hdr.Extra, zipextra.NewInfoZIPNewUnix(big.NewInt(int64(stat.Uid)), big.NewInt(int64(stat.Gid))).Encode()...)
+		hdr.Extra = extrafield.AppendUnixN(hdr.Extra, stat.Uid, stat.Gid)
 	}
 
 	return a.zw.CreateRaw(hdr)
