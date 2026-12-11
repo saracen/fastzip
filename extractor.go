@@ -186,10 +186,17 @@ func (e *Extractor) Extract(ctx context.Context) (err error) {
 	// exist) during this call, so that the MkdirAll below, which walks
 	// every path component through root from the chroot, isn't repeated
 	// for every entry sharing a parent that was just created. Only this
-	// loop populates and reads createdDirs: it runs sequentially, entries
-	// are only ever added beneath it, and nothing removes a directory
-	// before symlinks are created further down.
+	// loop and the symlink loop below read createdDirs, and they run
+	// sequentially. When a directory entry replaces what was at its path,
+	// the paths recorded at and beneath it are forgotten, along with their
+	// cached Roots: they were reached through what was replaced.
 	createdDirs := make(map[string]struct{})
+
+	// linkedDirs records the directories in createdDirs that a symbolic
+	// link entry then replaced. A directory entry for such a path has its
+	// metadata set through the link, which a Root scoped to the link's
+	// directory can't follow if it leads out of that directory.
+	var linkedDirs map[string]struct{}
 
 	limiter := make(chan struct{}, e.options.concurrency)
 
@@ -231,7 +238,20 @@ func (e *Extractor) Extract(ctx context.Context) (err error) {
 			continue
 
 		case file.Mode().IsDir():
-			err = e.createDirectory(root, name, file)
+			var replaced bool
+			replaced, err = e.createDirectory(root, name, file)
+			if replaced {
+				// Files extracted to this path before now went through
+				// what was replaced, a symbolic link most likely; those
+				// after it belong in the new directory.
+				dirRoots.invalidate(name)
+				prefix := name + string(filepath.Separator)
+				for d := range createdDirs {
+					if strings.HasPrefix(d, prefix) {
+						delete(createdDirs, d)
+					}
+				}
+			}
 			if err == nil {
 				createdDirs[name] = struct{}{}
 			}
@@ -244,15 +264,15 @@ func (e *Extractor) Extract(ctx context.Context) (err error) {
 			wg.Go(func() error {
 				defer func() { <-limiter }()
 
-				dirRoot, derr := dirRoots.acquire(dir)
+				d, derr := dirRoots.acquire(dir)
 				if derr != nil {
 					return e.explainEscape(root, name, derr)
 				}
-				defer dirRoots.release(dir)
+				defer dirRoots.release(d)
 
-				err := e.createFile(ctx, dirRoot, base, gf)
+				err := e.createFile(ctx, d.root, base, gf)
 				if err == nil {
-					err = e.updateFileMetadata(dirRoot, base, gf)
+					err = e.updateFileMetadata(d.root, base, gf)
 				}
 				if err != nil {
 					return e.explainEscape(root, name, err)
@@ -280,17 +300,28 @@ func (e *Extractor) Extract(ctx context.Context) (err error) {
 			return err
 		}
 
-		dirRoot, derr := dirRoots.acquire(filepath.Dir(name))
+		d, derr := dirRoots.acquire(filepath.Dir(name))
 		if derr != nil {
 			return e.explainEscape(root, name, derr)
 		}
 
 		// createSymlink() handles the symlink's own timestamp preservation
 		// but will update the parent directory's mtime to current time.
-		err = e.createSymlink(root, dirRoot, filepath.Base(name), name, file)
-		dirRoots.release(filepath.Dir(name))
+		err = e.createSymlink(root, d.root, filepath.Base(name), name, file)
+		dirRoots.release(d)
 		if err != nil {
 			return e.explainEscape(root, name, err)
+		}
+
+		// The link has replaced an empty directory that this call created or
+		// used: a Root cached for it refers to the directory that is gone.
+		if _, ok := createdDirs[name]; ok {
+			dirRoots.invalidate(name)
+			delete(createdDirs, name)
+			if linkedDirs == nil {
+				linkedDirs = make(map[string]struct{})
+			}
+			linkedDirs[name] = struct{}{}
 		}
 	}
 
@@ -306,14 +337,22 @@ func (e *Extractor) Extract(ctx context.Context) (err error) {
 			return err
 		}
 
-		dir := filepath.Dir(name)
-		dirRoot, derr := dirRoots.acquire(dir)
+		if _, ok := linkedDirs[name]; ok {
+			// A symbolic link is at this path now, and the metadata is set
+			// on what it leads to, which can be anywhere in the chroot.
+			if err := e.updateFileMetadata(root, name, file); err != nil {
+				return e.explainEscape(root, name, err)
+			}
+			continue
+		}
+
+		d, derr := dirRoots.acquire(filepath.Dir(name))
 		if derr != nil {
 			return e.explainEscape(root, name, derr)
 		}
 
-		err = e.updateFileMetadata(dirRoot, filepath.Base(name), file)
-		dirRoots.release(dir)
+		err = e.updateFileMetadata(d.root, filepath.Base(name), file)
+		dirRoots.release(d)
 		if err != nil {
 			return e.explainEscape(root, name, err)
 		}
@@ -339,8 +378,10 @@ func (e *Extractor) entryName(file *zip.File) (string, error) {
 	return filepath.Rel(e.chroot, path)
 }
 
-func (e *Extractor) createDirectory(root *os.Root, name string, file *zip.File) error {
-	err := root.Mkdir(name, 0777)
+// createDirectory creates the directory entry name. It reports whether it
+// replaced something other than a directory that was in its way.
+func (e *Extractor) createDirectory(root *os.Root, name string, file *zip.File) (replaced bool, err error) {
+	err = root.Mkdir(name, 0777)
 	if err != nil {
 		// Anything other than a directory in the way is replaced rather than
 		// kept: a symbolic link would otherwise be followed by the entries
@@ -352,13 +393,14 @@ func (e *Extractor) createDirectory(root *os.Root, name string, file *zip.File) 
 			err = nil
 			if !fi.IsDir() {
 				if err = root.Remove(name); err == nil {
+					replaced = true
 					err = root.Mkdir(name, 0777)
 				}
 			}
 		}
 	}
 	incOnSuccess(&e.entries, err)
-	return err
+	return replaced, err
 }
 
 // createSymlink creates the symlink entry file as base in dirRoot, which is

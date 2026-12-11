@@ -2,6 +2,8 @@ package fastzip
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -12,9 +14,13 @@ import (
 // is itself bounded by the extractor's configured concurrency.
 const dirRootCacheSize = 256
 
+// dirRootEntry is a directory's Root, as acquire returns it.
 type dirRootEntry struct {
 	root *os.Root
 	refs int
+	// stale is set once the entry has been invalidated: it is no longer in
+	// the cache, and is closed when its last user releases it.
+	stale bool
 }
 
 // dirRootCache caches os.Root handles opened on directories beneath a
@@ -24,7 +30,7 @@ type dirRootEntry struct {
 // repeated operations on files in that directory (by base name) turns an
 // O(depth) resolution into an O(1) one for everything after the first.
 //
-// A Root returned by acquire must only be used for operations that target
+// The Root of an entry returned by acquire must only be used for operations that target
 // the directory it was opened on by base name: it enforces containment
 // relative to that directory, not relative to the original chroot, so
 // resolving a path that itself needs to cross into a different part of the
@@ -35,6 +41,10 @@ type dirRootEntry struct {
 // an entry is only closed once acquired as many times as it has been
 // released, so a directory with operations in flight is never closed out
 // from under them.
+//
+// A cached Root refers to the directory that was at its path when it was
+// opened. When what is at a path is replaced, invalidate must be called so
+// that the path is opened again.
 type dirRootCache struct {
 	root *os.Root
 
@@ -50,16 +60,17 @@ func newDirRootCache(root *os.Root) *dirRootCache {
 	}
 }
 
-// acquire returns a Root scoped to dir, opening and caching one through the
-// chroot-scoped Root if there isn't one cached already. dir must already
-// exist: acquire does not create it. Every successful call must be matched
-// by a call to release once the returned Root is no longer being used.
-func (c *dirRootCache) acquire(dir string) (*os.Root, error) {
+// acquire returns an entry whose Root is scoped to dir, opening and caching
+// one through the chroot-scoped Root if there isn't one cached already. dir
+// must already exist: acquire does not create it. Every successful call must
+// be matched by a call to release, with the entry returned, once its Root is
+// no longer being used.
+func (c *dirRootCache) acquire(dir string) (*dirRootEntry, error) {
 	c.mu.Lock()
 	if e, ok := c.entries[dir]; ok {
 		e.refs++
 		c.mu.Unlock()
-		return e.root, nil
+		return e, nil
 	}
 	c.mu.Unlock()
 
@@ -77,27 +88,56 @@ func (c *dirRootCache) acquire(dir string) (*os.Root, error) {
 	if e, ok := c.entries[dir]; ok {
 		r.Close()
 		e.refs++
-		return e.root, nil
+		return e, nil
 	}
 
-	c.entries[dir] = &dirRootEntry{root: r, refs: 1}
+	e := &dirRootEntry{root: r, refs: 1}
+	c.entries[dir] = e
 	c.order = append(c.order, dir)
 	c.evictLocked()
 
-	return r, nil
+	return e, nil
 }
 
-// release matches a prior successful call to acquire for dir.
-func (c *dirRootCache) release(dir string) {
+// release matches a prior successful call to acquire that returned e.
+func (c *dirRootCache) release(e *dirRootEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	e, ok := c.entries[dir]
-	if !ok {
+	e.refs--
+	if e.stale {
+		if e.refs == 0 {
+			e.root.Close()
+		}
 		return
 	}
-	e.refs--
 	c.evictLocked()
+}
+
+// invalidate drops the cached Roots of dir and of every directory beneath
+// it. It must be called when what is at dir is replaced, by a directory in
+// place of a symbolic link or the other way around: the Roots cached for
+// those paths refer to the directories that were there before. An entry
+// that is still in use is closed once it is released.
+func (c *dirRootCache) invalidate(dir string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	prefix := dir + string(filepath.Separator)
+	kept := c.order[:0]
+	for _, d := range c.order {
+		if d != dir && !strings.HasPrefix(d, prefix) {
+			kept = append(kept, d)
+			continue
+		}
+		e := c.entries[d]
+		delete(c.entries, d)
+		e.stale = true
+		if e.refs == 0 {
+			e.root.Close()
+		}
+	}
+	c.order = kept
 }
 
 // evictLocked closes and removes cached entries with no outstanding
