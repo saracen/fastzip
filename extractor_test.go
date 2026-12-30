@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/zip"
@@ -164,8 +167,112 @@ func TestExtractorWithConcurrency(t *testing.T) {
 				require.NoError(t, e.Close())
 			} else {
 				assert.Error(t, err)
+				_, err = NewExtractor(filename, dir, WithSharedExtractorConcurrency(test.concurrency))
+				assert.ErrorIs(t, err, ErrMinConcurrency)
 			}
 		}
+	})
+}
+
+// Hold each regular file at the start of decompression until release is closed.
+func startHeldExtract(ctx context.Context, t *testing.T, archive, dst string, release <-chan struct{}, opts ...ExtractorOption) (<-chan struct{}, <-chan error) {
+	t.Helper()
+	e, err := NewExtractor(archive, dst, opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	started := make(chan struct{}, len(e.Files()))
+	e.RegisterDecompressor(zip.Store, func(r io.Reader) io.ReadCloser {
+		started <- struct{}{}
+		<-release
+		return io.NopCloser(r)
+	})
+	done := make(chan error, 1)
+	go func() { done <- e.Extract(ctx) }()
+	synctest.Wait()
+	return started, done
+}
+
+func TestSharedExtractorConcurrency(t *testing.T) {
+	t.Parallel()
+	archive := filepath.Join(t.TempDir(), "files.zip")
+	testWriteZip(t, archive, func(zw *zip.Writer) {
+		testZipFile(t, zw, "one", "1")
+		testZipFile(t, zw, "two", "2")
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		shared := WithSharedExtractorConcurrency(2)
+		dstA, dstB := t.TempDir(), t.TempDir()
+		releaseA, releaseB := make(chan struct{}), make(chan struct{})
+		a, doneA := startHeldExtract(t.Context(), t, archive, dstA, releaseA, shared, WithExtractorConcurrency(1))
+		b, doneB := startHeldExtract(t.Context(), t, archive, dstB, releaseB, WithExtractorConcurrency(2), shared)
+		assert.Len(t, a, 1)
+		assert.Len(t, b, 1)
+
+		// An extractor outside the group can still make progress.
+		assert.NoError(t, testExtractArchive(t, archive, t.TempDir()))
+		assert.NoError(t, testExtractArchive(t, archive, t.TempDir(), WithSharedExtractorConcurrency(2)))
+
+		// B can take both slots before A has finished its second file.
+		close(releaseA)
+		synctest.Wait()
+		assert.Len(t, b, 2)
+
+		close(releaseB)
+		assert.NoError(t, <-doneA)
+		assert.NoError(t, <-doneB)
+		for _, dst := range []string{dstA, dstB} {
+			for name, want := range map[string]string{"one": "1", "two": "2"} {
+				got, err := os.ReadFile(filepath.Join(dst, name))
+				require.NoError(t, err)
+				assert.Equal(t, want, string(got))
+			}
+		}
+	})
+}
+
+func TestSharedExtractorCancellation(t *testing.T) {
+	t.Parallel()
+	archive := filepath.Join(t.TempDir(), "file.zip")
+	testWriteZip(t, archive, func(zw *zip.Writer) {
+		testZipFile(t, zw, "file", "contents")
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		shared := WithSharedExtractorConcurrency(1)
+		release := make(chan struct{})
+		owner, done := startHeldExtract(t.Context(), t, archive, t.TempDir(), release, shared)
+		assert.Len(t, owner, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		waiting, result := startHeldExtract(ctx, t, archive, t.TempDir(), release, shared)
+		assert.Empty(t, result)
+		cancel()
+		synctest.Wait()
+		assert.Len(t, result, 1)
+		assert.Empty(t, waiting)
+		close(release)
+		assert.ErrorIs(t, <-result, context.Canceled)
+		assert.NoError(t, <-done)
+	})
+}
+
+func TestSharedExtractorError(t *testing.T) {
+	t.Parallel()
+	archive := filepath.Join(t.TempDir(), "file.zip")
+	testWriteZip(t, archive, func(zw *zip.Writer) {
+		testZipFile(t, zw, "file", "contents")
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		shared := WithSharedExtractorConcurrency(1)
+		e, err := NewExtractor(archive, t.TempDir(), shared)
+		require.NoError(t, err)
+		defer e.Close()
+		e.RegisterDecompressor(zip.Store, func(io.Reader) io.ReadCloser {
+			return io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))
+		})
+		require.ErrorIs(t, e.Extract(t.Context()), io.ErrUnexpectedEOF)
+		require.NoError(t, testExtractArchive(t, archive, t.TempDir(), shared))
 	})
 }
 

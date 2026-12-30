@@ -1,10 +1,13 @@
 package fastzip
 
+import "golang.org/x/sync/semaphore"
+
 // ExtractorOption is an option used when creating an extractor.
 type ExtractorOption func(*extractorOptions) error
 
 type extractorOptions struct {
 	concurrency       int
+	shared            *semaphore.Weighted
 	chownErrorHandler func(name string, err error) error
 	symlinkPolicy     SymlinkPolicy
 }
@@ -48,6 +51,23 @@ func WithExtractorConcurrency(n int) ExtractorOption {
 			return ErrMinConcurrency
 		}
 		o.concurrency = n
+		return nil
+	}
+}
+
+// WithSharedExtractorConcurrency limits the number of regular files extracted
+// concurrently across all extractors given the same option. Create the option
+// once and pass it to each extractor. Separate calls create independent limits.
+//
+// Each extractor is still subject to WithExtractorConcurrency. Waiting for a
+// shared slot stops when the extraction context is canceled.
+func WithSharedExtractorConcurrency(n int) ExtractorOption {
+	shared := semaphore.NewWeighted(int64(n))
+	return func(o *extractorOptions) error {
+		if n <= 0 {
+			return ErrMinConcurrency
+		}
+		o.shared = shared
 		return nil
 	}
 }
