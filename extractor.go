@@ -211,10 +211,18 @@ func (e *Extractor) Extract(ctx context.Context) (err error) {
 
 		default:
 			limiter <- struct{}{}
+			if e.options.shared != nil {
+				if err := e.options.shared.Acquire(ctx, 1); err != nil {
+					return err
+				}
+			}
 
 			gf := e.zr.File[i]
 			wg.Go(func() error {
 				defer func() { <-limiter }()
+				if e.options.shared != nil {
+					defer e.options.shared.Release(1)
+				}
 				err := e.createFile(ctx, root, name, gf)
 				if err == nil {
 					err = e.updateFileMetadata(root, name, gf)
